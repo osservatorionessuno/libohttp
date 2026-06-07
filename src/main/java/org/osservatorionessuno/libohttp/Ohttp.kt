@@ -59,22 +59,42 @@ class KeyConfig(
     val aeadId: Int,
 ) {
     companion object {
-        // key_id(8) | kem_id(16) | public_key(Npk) | algs_len(16) | (kdf_id(16) | aead_id(16))+
-        fun parse(b: ByteArray): KeyConfig {
-            require(b.size >= 41) { "key config too short" }
-            require(u16(b, 1) == KEM_X25519_HKDF_SHA256) { "unsupported KEM" }
-            val algsLen = u16(b, 35)
-            require(algsLen >= 4 && algsLen % 4 == 0 && 37 + algsLen <= b.size) { "bad symmetric algorithms" }
-            var o = 37
-            while (o < 37 + algsLen) {
+        // a single key config: key_id(8) | kem_id(16) | public_key(Npk) | algs_len(16) | (kdf_id(16) | aead_id(16))+
+        fun parse(b: ByteArray): KeyConfig = parseAt(b, 0, b.size) ?: throw IllegalArgumentException("unsupported key config")
+
+        // application/ohttp-keys: ([u16 length][key config])+, keeping each entry with a supported KEM and suite
+        fun parseList(b: ByteArray): List<KeyConfig> {
+            val out = ArrayList<KeyConfig>()
+            var o = 0
+            while (o + 2 <= b.size) {
+                val len = u16(b, o)
+                o += 2
+                require(o + len <= b.size) { "truncated key config list" }
+                parseAt(b, o, o + len)?.let { out.add(it) }
+                o += len
+            }
+            return out
+        }
+
+        // returns null when the entry's KEM or every advertised suite is unsupported
+        private fun parseAt(
+            b: ByteArray,
+            off: Int,
+            end: Int,
+        ): KeyConfig? {
+            if (end - off < 41 || u16(b, off + 1) != KEM_X25519_HKDF_SHA256) return null
+            val algsLen = u16(b, off + 35)
+            require(algsLen >= 4 && algsLen % 4 == 0 && off + 37 + algsLen <= end) { "bad symmetric algorithms" }
+            var o = off + 37
+            while (o < off + 37 + algsLen) {
                 val kdfId = u16(b, o)
                 val aeadId = u16(b, o + 2)
                 if (kdfId == KDF_HKDF_SHA256 && (aeadId == AEAD_AES_128_GCM || aeadId == AEAD_AES_256_GCM)) {
-                    return KeyConfig(b[0].toInt() and 0xFF, KEM_X25519_HKDF_SHA256, b.copyOfRange(3, 35), kdfId, aeadId)
+                    return KeyConfig(b[off].toInt() and 0xFF, KEM_X25519_HKDF_SHA256, b.copyOfRange(off + 3, off + 35), kdfId, aeadId)
                 }
                 o += 4
             }
-            throw IllegalArgumentException("no supported KDF/AEAD suite in key config")
+            return null
         }
     }
 }
@@ -98,6 +118,15 @@ class OhttpClient(
             encodedConfig: ByteArray,
             backend: HpkeBackend,
         ) = OhttpClient(KeyConfig.parse(encodedConfig), backend)
+
+        // pick the first usable config from an application/ohttp-keys list
+        fun fromKeyConfigList(
+            encodedConfigs: ByteArray,
+            backend: HpkeBackend,
+        ) = OhttpClient(
+            KeyConfig.parseList(encodedConfigs).firstOrNull() ?: throw IllegalArgumentException("no usable key config"),
+            backend,
+        )
     }
 }
 
