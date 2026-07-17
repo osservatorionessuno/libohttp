@@ -1,5 +1,10 @@
 package org.osservatorionessuno.libohttp
 
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.security.GeneralSecurityException
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
@@ -7,6 +12,7 @@ import javax.crypto.spec.SecretKeySpec
 
 // 9180 HPKE
 // 9458 OHTTP
+// draft-ietf-ohai-chunked-ohttp (chunked variant)
 
 // RFC 9180
 // §7.2 (KEM)
@@ -23,6 +29,10 @@ const val AEAD_AES_256_GCM = 0x0002
 const val MEDIA_TYPE_REQUEST = "message/ohttp-req"
 const val MEDIA_TYPE_RESPONSE = "message/ohttp-res"
 const val MEDIA_TYPE_KEYS = "application/ohttp-keys"
+
+// draft-ietf-ohai-chunked-ohttp §8
+const val MEDIA_TYPE_CHUNKED_REQUEST = "message/ohttp-chunked-req"
+const val MEDIA_TYPE_CHUNKED_RESPONSE = "message/ohttp-chunked-res"
 
 // RFC 9180 §5.1.1
 interface HpkeSender {
@@ -113,6 +123,18 @@ class OhttpClient(
         return EncapsulatedRequest(hdr + sender.encapsulation + ct, sender.encapsulation, secret, config.aeadId)
     }
 
+    // draft-ietf-ohai-chunked-ohttp §6.1: same setup as the non-chunked variant but with the
+    // chunked info string; the request body is then sealed chunk by chunk on the returned
+    // request, and sent as media type [MEDIA_TYPE_CHUNKED_REQUEST].
+    fun encapsulateChunkedRequest(): ChunkedRequest {
+        val hdr = byteArrayOf(config.keyId.toByte()) + u16b(config.kemId) + u16b(config.kdfId) + u16b(config.aeadId)
+        val info = CHUNKED_REQUEST_INFO + 0x00.toByte() + hdr
+        val sender = backend.setupBaseSender(config.kemId, config.kdfId, config.aeadId, config.publicKey, info)
+        val entropyLen = maxOf(AEAD_NONCE_LENGTH, aeadKeyLength(config.aeadId)) // max(Nn, Nk)
+        val secret = sender.export(CHUNKED_RESPONSE_INFO, entropyLen) // §6.2
+        return ChunkedRequest(hdr + sender.encapsulation, sender.encapsulation, secret, config.aeadId, sender)
+    }
+
     companion object {
         fun fromKeyConfig(
             encodedConfig: ByteArray,
@@ -139,16 +161,114 @@ class EncapsulatedRequest internal constructor(
 ) {
     // RFC 9458 §4.5
     fun decapsulateResponse(response: ByteArray): ByteArray {
-        val nk = aeadKeyLength(aeadId)
-        val nonceLen = maxOf(AEAD_NONCE_LENGTH, nk) // response_nonce = max(Nn, Nk)
+        val nonceLen = responseNonceLength(aeadId)
         require(response.size >= nonceLen) { "response too short" }
-        val responseNonce = response.copyOfRange(0, nonceLen)
-        val ct = response.copyOfRange(nonceLen, response.size)
-        val prk = hkdfExtract(enc + responseNonce, secret)
-        val key = hkdfExpand(prk, KEY_LABEL, nk)
-        val nonce = hkdfExpand(prk, NONCE_LABEL, AEAD_NONCE_LENGTH)
-        return aesGcmOpen(key, nonce, ct)
+        val (key, nonce) = deriveResponseKeys(enc, secret, aeadId, response.copyOfRange(0, nonceLen))
+        return aesGcmOpen(key, nonce, response.copyOfRange(nonceLen, response.size))
     }
+}
+
+// draft-ietf-ohai-chunked-ohttp. [header] is the Chunked Request Header of §4 (key/algorithm IDs
+// plus the KEM encapsulated key): send it first, then each sealed chunk, as one HTTP content.
+class ChunkedRequest internal constructor(
+    val header: ByteArray,
+    private val enc: ByteArray,
+    private val secret: ByteArray,
+    private val aeadId: Int,
+    private val sender: HpkeSender,
+) {
+    // §6.1: non-final chunks are HPKE-sealed with an empty AAD and length-prefixed; the HPKE
+    // sequence number protects their order. Zero-length plaintext is reserved for the final chunk.
+    fun sealChunk(chunk: ByteArray): ByteArray {
+        require(chunk.isNotEmpty()) { "non-final chunk must not be empty" }
+        val sealed = sender.seal(EMPTY, chunk)
+        return varint(sealed.size.toLong()) + sealed
+    }
+
+    // §6.1: the final chunk is sealed with the AAD "final" and prefixed with a zero length — it
+    // extends to the end of the outer stream, and its AAD is what authenticates the message as
+    // complete rather than truncated.
+    fun sealFinalChunk(chunk: ByteArray): ByteArray = varint(0) + sender.seal(FINAL_AAD, chunk)
+
+    // §5/§6.2. Each chunk of the returned stream is released only after its own AEAD tag
+    // verified (order is bound by the counter in the nonce), so the plaintext is authenticated
+    // as it flows; EOF is only ever reported after the "final"-AAD chunk opened — truncation or
+    // tampering anywhere instead throws from the read that hits it.
+    fun decapsulateChunkedResponse(
+        response: InputStream,
+        maxChunkBytes: Int = DEFAULT_MAX_CHUNK_BYTES,
+    ): InputStream {
+        val responseNonce = readExactly(response, responseNonceLength(aeadId), "response too short")
+        val (key, nonce) = deriveResponseKeys(enc, secret, aeadId, responseNonce)
+        return ChunkedResponseStream(response, key, nonce, maxChunkBytes)
+    }
+}
+
+// draft-ietf-ohai-chunked-ohttp §5/§6.2: length-prefixed AEAD chunks under the derived response
+// key, with the chunk counter XORed into the nonce and a zero length marking the final chunk,
+// which runs to the end of the outer stream and must carry the "final" AAD.
+private class ChunkedResponseStream(
+    private val input: InputStream,
+    private val key: ByteArray,
+    private val aeadNonce: ByteArray,
+    private val maxChunkBytes: Int,
+) : InputStream() {
+    private var counter = 0L
+    private var buf = EMPTY
+    private var pos = 0
+    private var sawFinal = false
+
+    override fun read(): Int {
+        val one = ByteArray(1)
+        return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xFF
+    }
+
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int {
+        if (len == 0) return 0
+        while (pos == buf.size) {
+            if (sawFinal) return -1
+            openNextChunk()
+        }
+        val n = minOf(len, buf.size - pos)
+        buf.copyInto(b, off, pos, pos + n)
+        pos += n
+        return n
+    }
+
+    private fun openNextChunk() {
+        val length = readVarint(input) // EOF here, before a final chunk was seen, throws: truncation
+        if (length > maxChunkBytes) throw IOException("chunk exceeds $maxChunkBytes bytes")
+        sawFinal = length == 0L // §5: a zero length means the chunk extends to the end of the stream
+        val sealed = if (sawFinal) readToEnd() else readExactly(input, length.toInt(), "truncated chunk")
+        buf =
+            try {
+                aesGcmOpen(key, chunkNonce(aeadNonce, counter), sealed, if (sawFinal) FINAL_AAD else EMPTY)
+            } catch (e: GeneralSecurityException) {
+                throw IOException("chunk failed authentication", e)
+            }
+        counter++
+        // §6: a non-final chunk with no data must be treated as a decryption error
+        if (!sawFinal && buf.isEmpty()) throw IOException("empty non-final chunk")
+        pos = 0
+    }
+
+    private fun readToEnd(): ByteArray {
+        val out = ByteArrayOutputStream()
+        val chunk = ByteArray(8 * 1024)
+        while (true) {
+            val r = input.read(chunk)
+            if (r < 0) break
+            out.write(chunk, 0, r)
+            if (out.size() > maxChunkBytes) throw IOException("chunk exceeds $maxChunkBytes bytes")
+        }
+        return out.toByteArray()
+    }
+
+    override fun close() = input.close()
 }
 
 private const val AEAD_NONCE_LENGTH = 12 // Nn, AES-GCM
@@ -157,6 +277,83 @@ private val REQUEST_INFO = "message/bhttp request".toByteArray(Charsets.US_ASCII
 private val RESPONSE_INFO = "message/bhttp response".toByteArray(Charsets.US_ASCII)
 private val KEY_LABEL = "key".toByteArray(Charsets.US_ASCII)
 private val NONCE_LABEL = "nonce".toByteArray(Charsets.US_ASCII)
+
+// draft-ietf-ohai-chunked-ohttp §6.1/§6.2
+private val CHUNKED_REQUEST_INFO = "message/bhttp chunked request".toByteArray(Charsets.US_ASCII)
+private val CHUNKED_RESPONSE_INFO = "message/bhttp chunked response".toByteArray(Charsets.US_ASCII)
+private val FINAL_AAD = "final".toByteArray(Charsets.US_ASCII) // §6: sentinel AAD of the final chunk
+
+// Receivers MUST accept 2^14-octet chunks (§3); we accept far beyond that, bounded only so a
+// hostile length prefix cannot force an unbounded allocation.
+private const val DEFAULT_MAX_CHUNK_BYTES = 1 shl 20
+
+// QUIC variable-length integers (RFC 9000 §16), the chunk length prefix encoding (§4/§5)
+private fun varint(v: Long): ByteArray =
+    when {
+        v < 0x40 -> byteArrayOf(v.toByte())
+        v < 0x4000 -> byteArrayOf((0x40 or (v ushr 8).toInt()).toByte(), v.toByte())
+        v < 0x40000000 -> byteArrayOf((0x80 or (v ushr 24).toInt()).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+        else -> ByteArray(8) { i -> (v ushr (56 - 8 * i)).toByte() }.also { it[0] = (it[0].toInt() or 0xC0).toByte() }
+    }
+
+private fun readVarint(input: InputStream): Long {
+    val first = input.read()
+    if (first < 0) throw EOFException("truncated before final chunk")
+    val len = 1 shl (first ushr 6)
+    var v = (first and 0x3F).toLong()
+    for (i in 1 until len) {
+        val b = input.read()
+        if (b < 0) throw EOFException("truncated length prefix")
+        v = (v shl 8) or b.toLong()
+    }
+    return v
+}
+
+// response_nonce = max(Nn, Nk), RFC 9458 §4.4 / draft chunked §6.2
+private fun responseNonceLength(aeadId: Int) = maxOf(AEAD_NONCE_LENGTH, aeadKeyLength(aeadId))
+
+// aead_key/aead_nonce from the exported secret and the response nonce — the derivation is
+// identical for the non-chunked (RFC 9458 §4.4) and chunked (draft §6.2) variants.
+private fun deriveResponseKeys(
+    enc: ByteArray,
+    secret: ByteArray,
+    aeadId: Int,
+    responseNonce: ByteArray,
+): Pair<ByteArray, ByteArray> {
+    val prk = hkdfExtract(enc + responseNonce, secret)
+    return hkdfExpand(prk, KEY_LABEL, aeadKeyLength(aeadId)) to hkdfExpand(prk, NONCE_LABEL, AEAD_NONCE_LENGTH)
+}
+
+// draft chunked §6.2: chunk_nonce = aead_nonce XOR encode(Nn, counter)
+private fun chunkNonce(
+    aeadNonce: ByteArray,
+    counter: Long,
+): ByteArray {
+    val nonce = aeadNonce.copyOf()
+    var c = counter
+    var i = nonce.size - 1
+    while (c != 0L) {
+        nonce[i] = (nonce[i].toInt() xor (c and 0xFF).toInt()).toByte()
+        c = c ushr 8
+        i--
+    }
+    return nonce
+}
+
+private fun readExactly(
+    input: InputStream,
+    n: Int,
+    truncationError: String,
+): ByteArray {
+    val out = ByteArray(n)
+    var got = 0
+    while (got < n) {
+        val r = input.read(out, got, n - got)
+        if (r < 0) throw EOFException(truncationError)
+        got += r
+    }
+    return out
+}
 
 private fun aeadKeyLength(aeadId: Int) =
     when (aeadId) { // Nk
@@ -207,7 +404,9 @@ private fun aesGcmOpen(
     key: ByteArray,
     nonce: ByteArray,
     ct: ByteArray,
+    aad: ByteArray = EMPTY,
 ) = Cipher.getInstance("AES/GCM/NoPadding").run {
     init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+    if (aad.isNotEmpty()) updateAAD(aad)
     doFinal(ct)
 }

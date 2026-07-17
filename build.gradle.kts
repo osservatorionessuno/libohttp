@@ -27,6 +27,8 @@ kotlin {
 // HPKE is supplied by a backend (see libohttp-hpke-bc)
 dependencies {
     testImplementation(libs.junit.jupiter)
+    // Tests need a concrete HPKE backend; consumers still supply their own (see libohttp-hpke-bc)
+    testImplementation(libs.bouncycastle)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
