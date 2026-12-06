@@ -15,8 +15,41 @@ import javax.crypto.spec.SecretKeySpec
 // draft-ietf-ohai-chunked-ohttp (chunked variant)
 
 // RFC 9180
-// §7.2 (KEM)
+// §7.1 (KEM), IANA HPKE KEM registry
+const val KEM_P256_HKDF_SHA256 = 0x0010
+const val KEM_P384_HKDF_SHA384 = 0x0011
+const val KEM_P521_HKDF_SHA512 = 0x0012
 const val KEM_X25519_HKDF_SHA256 = 0x0020
+const val KEM_X448_HKDF_SHA512 = 0x0021
+
+// draft-ietf-hpke-pq: post-quantum, and post-quantum/traditional hybrids
+const val KEM_ML_KEM_512 = 0x0040
+const val KEM_ML_KEM_768 = 0x0041
+const val KEM_ML_KEM_1024 = 0x0042
+const val KEM_MLKEM768_P256 = 0x0050
+const val KEM_MLKEM1024_P384 = 0x0051
+const val KEM_MLKEM768_X25519 = 0x647a // X-Wing
+
+// preferred over the traditional KEMs when picking a key config
+private val POST_QUANTUM_KEMS =
+    setOf(KEM_ML_KEM_512, KEM_ML_KEM_768, KEM_ML_KEM_1024, KEM_MLKEM768_P256, KEM_MLKEM1024_P384, KEM_MLKEM768_X25519)
+
+// public key size (Npk) per KEM; the key config carries no length for the key. Whether a KEM
+// can be used is the HpkeBackend's call.
+private val KEM_NPK =
+    mapOf(
+        KEM_P256_HKDF_SHA256 to 65,
+        KEM_P384_HKDF_SHA384 to 97,
+        KEM_P521_HKDF_SHA512 to 133,
+        KEM_X25519_HKDF_SHA256 to 32,
+        KEM_X448_HKDF_SHA512 to 56,
+        KEM_ML_KEM_512 to 800,
+        KEM_ML_KEM_768 to 1184,
+        KEM_ML_KEM_1024 to 1568,
+        KEM_MLKEM768_P256 to 1249,
+        KEM_MLKEM1024_P384 to 1665,
+        KEM_MLKEM768_X25519 to 1216,
+    )
 
 // §7.2 (KDF)
 const val KDF_HKDF_SHA256 = 0x0001
@@ -51,6 +84,10 @@ interface HpkeSender {
 
 // HPKE backend, pluggable from a separate package
 interface HpkeBackend {
+    // whether this backend can run the KEM; a KEM it lacks is skipped when picking a key config.
+    // Backends predating this method are assumed to run only the mandatory X25519.
+    fun supportsKem(kemId: Int): Boolean = kemId == KEM_X25519_HKDF_SHA256
+
     fun setupBaseSender(
         kemId: Int,
         kdfId: Int,
@@ -92,15 +129,19 @@ class KeyConfig(
             off: Int,
             end: Int,
         ): KeyConfig? {
-            if (end - off < 41 || u16(b, off + 1) != KEM_X25519_HKDF_SHA256) return null
-            val algsLen = u16(b, off + 35)
-            require(algsLen >= 4 && algsLen % 4 == 0 && off + 37 + algsLen <= end) { "bad symmetric algorithms" }
-            var o = off + 37
-            while (o < off + 37 + algsLen) {
+            if (end - off < 3) return null
+            val kemId = u16(b, off + 1)
+            val npk = KEM_NPK[kemId] ?: return null
+            val algsOff = off + 3 + npk
+            if (end - algsOff < 6) return null
+            val algsLen = u16(b, algsOff)
+            require(algsLen >= 4 && algsLen % 4 == 0 && algsOff + 2 + algsLen <= end) { "bad symmetric algorithms" }
+            var o = algsOff + 2
+            while (o < algsOff + 2 + algsLen) {
                 val kdfId = u16(b, o)
                 val aeadId = u16(b, o + 2)
                 if (kdfId == KDF_HKDF_SHA256 && (aeadId == AEAD_AES_128_GCM || aeadId == AEAD_AES_256_GCM)) {
-                    return KeyConfig(b[off].toInt() and 0xFF, KEM_X25519_HKDF_SHA256, b.copyOfRange(off + 3, off + 35), kdfId, aeadId)
+                    return KeyConfig(b[off].toInt() and 0xFF, kemId, b.copyOfRange(off + 3, algsOff), kdfId, aeadId)
                 }
                 o += 4
             }
@@ -110,7 +151,7 @@ class KeyConfig(
 }
 
 class OhttpClient(
-    private val config: KeyConfig,
+    internal val config: KeyConfig,
     private val backend: HpkeBackend,
 ) {
     // RFC 9458 §4.3
@@ -141,14 +182,23 @@ class OhttpClient(
             backend: HpkeBackend,
         ) = OhttpClient(KeyConfig.parse(encodedConfig), backend)
 
-        // pick the first usable config from an application/ohttp-keys list
+        // pick a config from an application/ohttp-keys list, among those whose KEM the backend
+        // supports: a post-quantum one if offered, else the first; or with [kems] the first of
+        // those in the caller's order
         fun fromKeyConfigList(
             encodedConfigs: ByteArray,
             backend: HpkeBackend,
-        ) = OhttpClient(
-            KeyConfig.parseList(encodedConfigs).firstOrNull() ?: throw IllegalArgumentException("no usable key config"),
-            backend,
-        )
+            kems: List<Int>? = null,
+        ): OhttpClient {
+            val configs = KeyConfig.parseList(encodedConfigs).filter { backend.supportsKem(it.kemId) }
+            val config =
+                if (kems == null) {
+                    configs.firstOrNull { it.kemId in POST_QUANTUM_KEMS } ?: configs.firstOrNull()
+                } else {
+                    kems.firstNotNullOfOrNull { kem -> configs.firstOrNull { it.kemId == kem } }
+                } ?: throw IllegalArgumentException("no usable key config")
+            return OhttpClient(config, backend)
+        }
     }
 }
 

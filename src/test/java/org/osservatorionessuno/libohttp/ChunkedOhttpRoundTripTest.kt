@@ -47,6 +47,22 @@ class ChunkedOhttpRoundTripTest {
     }
 
     @Test
+    fun `round trip over every registered KEM`() {
+        // the gateway's key config is built from BC's serialized public key, so a wrong Npk in
+        // the parser's table would fail to parse here
+        for (kemId in ALL_KEMS) {
+            val gw = gateway(kemId)
+            val request = gw.client.encapsulateChunkedRequest()
+            assertEquals(7 + gw.hpke.encSize, request.header.size, "kem ${kemId.toString(16)}") // hdr + Nenc
+            val (ctx, body) = gw.openRequest(request.header + request.sealFinalChunk("req".toByteArray()))
+            assertEquals("req", String(body))
+            val response = gw.sealResponse(ctx, listOf("resp".toByteArray()))
+            val plaintext = request.decapsulateChunkedResponse(ByteArrayInputStream(response)).use { it.readBytes() }
+            assertEquals("resp", String(plaintext))
+        }
+    }
+
+    @Test
     fun `large chunked response streams through`() {
         val gw = gateway()
         val request = gw.client.encapsulateChunkedRequest()
@@ -106,9 +122,24 @@ class ChunkedOhttpRoundTripTest {
 
 // --- gateway side, per §6.1/§6.2, independent of the implementation under test ---------------
 
+private val ALL_KEMS =
+    listOf(
+        KEM_P256_HKDF_SHA256,
+        KEM_P384_HKDF_SHA384,
+        KEM_P521_HKDF_SHA512,
+        KEM_X25519_HKDF_SHA256,
+        KEM_X448_HKDF_SHA512,
+        KEM_ML_KEM_512,
+        KEM_ML_KEM_768,
+        KEM_ML_KEM_1024,
+        KEM_MLKEM768_P256,
+        KEM_MLKEM1024_P384,
+        KEM_MLKEM768_X25519,
+    )
+
 private class Gateway(
     val client: OhttpClient,
-    private val hpke: HPKE,
+    val hpke: HPKE,
     private val keyPair: AsymmetricCipherKeyPair,
 ) {
     // §6.1: open the chunked request; returns the recipient context (for the response) and body
@@ -161,17 +192,19 @@ private class RecipientState(
     val enc: ByteArray,
 )
 
-private fun gateway(): Gateway {
-    val hpke = HPKE(HPKE.mode_base, KEM_X25519_HKDF_SHA256.toShort(), KDF_HKDF_SHA256.toShort(), AEAD_AES_128_GCM.toShort())
+private fun gateway(kemId: Int = KEM_X25519_HKDF_SHA256): Gateway {
+    val hpke = HPKE(HPKE.mode_base, kemId.toShort(), KDF_HKDF_SHA256.toShort(), AEAD_AES_128_GCM.toShort())
     val keyPair = hpke.generatePrivateKey()
     val config =
-        byteArrayOf(0x2A) + u16(KEM_X25519_HKDF_SHA256) + hpke.serializePublicKey(keyPair.public) +
+        byteArrayOf(0x2A) + u16(kemId) + hpke.serializePublicKey(keyPair.public) +
             u16(4) + u16(KDF_HKDF_SHA256) + u16(AEAD_AES_128_GCM)
     return Gateway(OhttpClient.fromKeyConfig(config, BcTestBackend()), hpke, keyPair)
 }
 
 // Minimal HpkeBackend on BC, mirroring libohttp-hpke-bc's production backend
 private class BcTestBackend : HpkeBackend {
+    override fun supportsKem(kemId: Int) = runCatching { HPKE(HPKE.mode_base, kemId.toShort(), 1, 1) }.isSuccess
+
     override fun setupBaseSender(
         kemId: Int,
         kdfId: Int,
