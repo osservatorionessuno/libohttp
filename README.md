@@ -14,7 +14,17 @@ val encapsulated = client.encapsulateRequest(bhttpRequestBytes)   // message/oht
 val bhttpResponseBytes = encapsulated.decapsulateResponse(ohttpResBody)
 ```
 
-## Supported ciphersuite
+## Supported ciphersuites
 
-The mandatory-to-implement suite (RFC 9458 §8.2): KEM `0x0020` DHKEM(X25519, HKDF-SHA256),
-KDF `0x0001` HKDF-SHA256, AEAD `0x0001` AES-128-GCM (AES-256-GCM `0x0002` also accepted).
+KDF `0x0001` HKDF-SHA256 with AEAD `0x0001` AES-128-GCM (the mandatory-to-implement suite, RFC 9458
+§8.2) or `0x0002` AES-256-GCM.
+
+Every KEM in the IANA HPKE KEM registry is parsed: DHKEM over P-256, P-384, P-521, X25519 and X448,
+ML-KEM-512/768/1024, and the hybrids MLKEM768-P256, MLKEM1024-P384 and MLKEM768-X25519 (X-Wing,
+draft-ietf-hpke-pq). Which of them can be used depends on the `HpkeBackend`: with
+[libohttp-hpke-bc](https://github.com/osservatorionessuno/libohttp-hpke-bc) that is BouncyCastle's
+HPKE, which has all of them from 1.87 and only the DHKEMs before.
+
+`OhttpClient.fromKeyConfigList` prefers a post-quantum KEM: it takes the first entry the backend
+supports whose KEM is post-quantum, else the first supported entry. The `kems` argument replaces that
+with an explicit order; `kems = listOf(KEM_MLKEM768_X25519)` refuses any classical fallback.
